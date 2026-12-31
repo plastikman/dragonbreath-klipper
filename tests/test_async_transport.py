@@ -391,6 +391,52 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertNotIn(
             "id", self.dev.snapshot()["control"]["lease"])
 
+    def _heat_to(self, transport, target):
+        self.wait_initial_off(transport)
+        transport.set_target(target)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == target, timeout=5.0))
+
+    def test_refused_new_target_turns_off_the_old_heat(self):
+        transport = self.transport()
+        self._heat_to(transport, 53.0)
+        original = self.dev.handle_command
+
+        def refuse(body):
+            if body["command"]["name"] == "power_on":
+                return 409, {"ok": False, "error": "revision_conflict",
+                             "state": self.dev.snapshot()}
+            return original(body)
+
+        self.dev.handle_command = refuse
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+        self.assertEqual(0.0, transport._desired_target)
+
+    def test_losing_control_turns_off_our_own_heat(self):
+        # Another client changes something, but the heat still runs on our lease.
+        transport = self.transport()
+        self._heat_to(transport, 50.0)
+        with self.dev._lock:
+            self.dev.state["state_revision"] += 1
+            self.dev.state["source"] = "web"
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+
+    def test_heat_started_by_someone_else_is_left_alone(self):
+        transport = self.transport()
+        self._heat_to(transport, 50.0)
+        with self.dev._lock:
+            self.dev.state["state_revision"] += 1
+            self.dev.state["source"] = "web"
+            self.dev.state["target"]["effective_c"] = 45.0
+            self.dev.state["control"]["lease"]["owner"] = "web-steve"
+        self.assertTrue(_wait_until(
+            lambda: transport._lease_id is None, timeout=5.0))
+        time.sleep(0.4)
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []
         transport = self.transport(on_message=messages.append)

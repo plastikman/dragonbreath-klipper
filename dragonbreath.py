@@ -336,6 +336,11 @@ class _DragonBreathHTTP:
                 if pending["target"] > 0.:
                     self._desired_target = 0.
                     self._lease_id = None
+                    if self._heating_for_us(data.get("state")):
+                        # Refused, but the device still heats on our lease (for
+                        # an earlier target): turn that off as well.
+                        self._intent_seq += 1
+                        self._wake.set()
                 if self._pending is pending:
                     self._pending = None
             return True
@@ -393,6 +398,14 @@ class _DragonBreathHTTP:
             return True
         return False
 
+    def _heating_for_us(self, state):
+        try:
+            lease = state["control"]["lease"]
+            return bool(lease.get("active")
+                        and lease.get("owner") == self._actor_id)
+        except (AttributeError, KeyError, TypeError):
+            return False
+
     # -- authoritative state + API handshake --
     def _handshake(self):
         status, data = self._request_json("GET", "/api/v2/info", quiet=True)
@@ -444,6 +457,11 @@ class _DragonBreathHTTP:
             if self._lease_id and not owned:
                 self._lease_id = None
                 self._desired_target = 0.
+                if self._heating_for_us(data):
+                    # Giving up control must not leave our own heat on.
+                    self._intent_seq += 1
+                    self._pending = None
+                    self._wake.set()
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 
