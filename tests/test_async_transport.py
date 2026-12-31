@@ -28,6 +28,7 @@ class _MockDevice:
         self.command_fail_times = 0
         self.lose_next_power_on_reply = False
         self.state_fail_times = 0
+        self.drop_commands = False
         self.replies = {}
         self.external_after_command_failure = False
         self.reject_next_power_on = False
@@ -236,6 +237,9 @@ def _make_handler(dev):
             if self.path == "/api/v2/command":
                 if dev.command_delay:
                     time.sleep(dev.command_delay)
+                if dev.drop_commands:
+                    self.close_connection = True
+                    return
                 # Like the firmware: a repeated request_id gets the first answer.
                 if body["request_id"] in dev.replies:
                     status, response = dev.replies[body["request_id"]]
@@ -465,6 +469,41 @@ class ApiV2TransportTest(unittest.TestCase):
         # Failing for longer than the limit is still reported.
         self.dev.state_fail_times = 1000
         self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+
+    def test_failing_commands_are_a_disconnect(self):
+        # The command paths catch transport errors themselves. Reading the state
+        # still works here, and must not restart the time limit.
+        saved = dragonbreath.DISCONNECT_AFTER_SECONDS
+        dragonbreath.DISCONNECT_AFTER_SECONDS = 0.5
+        self.addCleanup(
+            setattr, dragonbreath, "DISCONNECT_AFTER_SECONDS", saved)
+        for name, send in (
+                ("target", lambda t: t.set_target(50.0)),
+                ("fan", lambda t: t.set_fan(40)),
+                ("queued command", lambda t: t.reset_fault())):
+            with self.subTest(name):
+                lost = []
+                self.dev.drop_commands = False
+                transport = self.transport(
+                    on_disconnect=lambda: lost.append(time.monotonic()))
+                self.wait_initial_off(transport)
+                self.dev.drop_commands = True
+                started = time.monotonic()
+                send(transport)
+                self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+                self.assertGreaterEqual(lost[0] - started, 0.4)
+                # Once commands get through again, no more is reported.
+                self.dev.drop_commands = False
+                self.assertTrue(_wait_until(
+                    lambda: not transport._cmd_queue
+                    and transport._applied_seq == transport._intent_seq
+                    and transport._last_sent_fan == transport._desired_fan,
+                    timeout=5.0))
+                time.sleep(0.3)
+                count = len(lost)
+                time.sleep(0.6)
+                self.assertEqual(count, len(lost))
+                transport.stop()
 
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []

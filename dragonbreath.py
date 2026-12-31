@@ -193,15 +193,19 @@ class _DragonBreathHTTP:
                         next_heartbeat = now + HEARTBEAT_INTERVAL
                     else:
                         cycle_ok = False
-                failing_since = None
             except Exception as exc:
                 logger.debug("dragonbreath: worker cycle error: %s", exc)
+                cycle_ok = False
+            # The command paths catch their own transport errors and return
+            # False, so go by cycle_ok, not only by exceptions.
+            if cycle_ok:
+                failing_since = None
+            else:
                 if failing_since is None:
                     failing_since = cycle_start
                 if (time.monotonic() - failing_since
                         >= DISCONNECT_AFTER_SECONDS):
                     self._on_disconnect()
-                cycle_ok = False
             fail_shift = 0 if cycle_ok else min(
                 fail_shift + 1, WRITE_BACKOFF_MAX_SHIFT)
             delay = self._poll * (1 << fail_shift)
