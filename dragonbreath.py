@@ -85,6 +85,9 @@ SSE_BACKOFF_MAX_SHIFT = 6
 SSE_BACKOFF_MAX_SECONDS = 30.
 API_VERSION = 2
 HEARTBEAT_INTERVAL = 30.
+# Report "disconnected" once requests have kept failing for this long. A single
+# lost request (it times out after 4 s) is retried first.
+DISCONNECT_AFTER_SECONDS = 12.
 
 
 # ─── DragonBreath HTTP transport ────────────────────────────────────────────────
@@ -156,8 +159,10 @@ class _DragonBreathHTTP:
     def _run(self):
         fail_shift = 0
         next_heartbeat = 0.
+        failing_since = None
         while self._running:
             cycle_ok = True
+            cycle_start = time.monotonic()
             try:
                 if self._latest_state is None:
                     self._handshake()
@@ -188,9 +193,14 @@ class _DragonBreathHTTP:
                         next_heartbeat = now + HEARTBEAT_INTERVAL
                     else:
                         cycle_ok = False
+                failing_since = None
             except Exception as exc:
                 logger.debug("dragonbreath: worker cycle error: %s", exc)
-                self._on_disconnect()
+                if failing_since is None:
+                    failing_since = cycle_start
+                if (time.monotonic() - failing_since
+                        >= DISCONNECT_AFTER_SECONDS):
+                    self._on_disconnect()
                 cycle_ok = False
             fail_shift = 0 if cycle_ok else min(
                 fail_shift + 1, WRITE_BACKOFF_MAX_SHIFT)

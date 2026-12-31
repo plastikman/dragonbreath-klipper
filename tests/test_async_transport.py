@@ -449,6 +449,23 @@ class ApiV2TransportTest(unittest.TestCase):
             lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
         self.assertEqual(0.0, transport._desired_target)
 
+    def test_short_outage_is_not_a_disconnect(self):
+        saved = dragonbreath.DISCONNECT_AFTER_SECONDS
+        dragonbreath.DISCONNECT_AFTER_SECONDS = 0.5
+        self.addCleanup(
+            setattr, dragonbreath, "DISCONNECT_AFTER_SECONDS", saved)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        self.dev.state_fail_times = 1
+        self.assertTrue(_wait_until(
+            lambda: self.dev.state_fail_times == 0, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual([], lost)
+        # Failing for longer than the limit is still reported.
+        self.dev.state_fail_times = 1000
+        self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []
         transport = self.transport(on_message=messages.append)
