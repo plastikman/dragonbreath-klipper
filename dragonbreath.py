@@ -362,11 +362,6 @@ class _DragonBreathHTTP:
                 if pending["target"] > 0.:
                     self._desired_target = 0.
                     self._lease_id = None
-                    if self._heating_for_us(data.get("state")):
-                        # Refused, but the device still heats on our behalf (an
-                        # earlier target, or this one with its reply lost).
-                        self._intent_seq += 1
-                        self._wake.set()
                 if self._pending is pending:
                     self._pending = None
             return True
@@ -489,11 +484,6 @@ class _DragonBreathHTTP:
             if self._lease_id and not owned:
                 self._lease_id = None
                 self._desired_target = 0.
-                if self._heating_for_us(data):
-                    # Giving up control must not leave our own heat on.
-                    self._intent_seq += 1
-                    self._pending = None
-                    self._wake.set()
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 

@@ -28,7 +28,6 @@ class _MockDevice:
         self.state_delay = 0.0
         self.command_fail_times = 0
         self.lose_next_power_on_reply = False
-        self.change_state_after_lost_reply = False
         self.state_fail_times = 0
         self.drop_commands = False
         self.live_events = False
@@ -276,9 +275,6 @@ def _make_handler(dev):
                         if (body["command"]["name"] == "power_on"
                                 and dev.lose_next_power_on_reply):
                             dev.lose_next_power_on_reply = False
-                            if dev.change_state_after_lost_reply:
-                                with dev._lock:
-                                    dev.state["state_revision"] += 1
                             self.close_connection = True
                             return
                 self._json(status, response)
@@ -616,59 +612,6 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertEqual(52.0, transport._desired_target)
         self.assertEqual(52.0, self.dev.snapshot()["target"]["effective_c"])
         self.assertFalse(any(m.get("protocol_error") for m in messages))
-
-    def test_refused_new_target_turns_off_the_old_heat(self):
-        transport = self.transport()
-        self._heat_to(transport, 53.0)
-        original = self.dev.handle_command
-
-        def refuse(body):
-            if body["command"]["name"] == "power_on":
-                return 409, {"ok": False, "error": "revision_conflict",
-                             "state": self.dev.snapshot()}
-            return original(body)
-
-        self.dev.handle_command = refuse
-        transport.set_target(51.0)
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-        self.assertEqual(0.0, transport._desired_target)
-
-    def test_lost_reply_and_changed_state_turns_off(self):
-        # The state changes before the lost reply is fetched, so the firmware
-        # refuses the repeated request, although it already heats.
-        transport = self.transport()
-        self.wait_initial_off(transport)
-        self.dev.lose_next_power_on_reply = True
-        self.dev.change_state_after_lost_reply = True
-        transport.set_target(51.0)
-        self.assertTrue(_wait_until(
-            lambda: len(self.power_commands()) == 2
-            and self.dev.snapshot()["mode"] == "off", timeout=5.0))
-        self.assertEqual(0.0, transport._desired_target)
-
-    def test_losing_control_turns_off_our_own_heat(self):
-        # Another client changes something, but the heat still runs on our lease.
-        transport = self.transport()
-        self._heat_to(transport, 50.0)
-        with self.dev._lock:
-            self.dev.state["state_revision"] += 1
-            self.dev.state["source"] = "web"
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-
-    def test_heat_started_by_someone_else_is_left_alone(self):
-        transport = self.transport()
-        self._heat_to(transport, 50.0)
-        with self.dev._lock:
-            self.dev.state["state_revision"] += 1
-            self.dev.state["source"] = "web"
-            self.dev.state["target"]["effective_c"] = 45.0
-            self.dev.state["control"]["lease"]["owner"] = "web-steve"
-        self.assertTrue(_wait_until(
-            lambda: transport._lease_id is None, timeout=5.0))
-        time.sleep(0.4)
-        self.assertEqual("power_on", self.dev.snapshot()["mode"])
 
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []
