@@ -115,6 +115,7 @@ class _DragonBreathHTTP:
         self._event_thread = None
         self._event_response = None
         self._event_live = False
+        self._link_down = False     # a disconnect was reported, not yet recovered
         self._state_lock = threading.Lock()
         self._latest_state = None
         self._lease_id = None
@@ -183,12 +184,11 @@ class _DragonBreathHTTP:
                 now = time.monotonic()
                 with self._state_lock:
                     lease = self._lease_id
-                    # An unanswered POWER_ON may already have replaced this lease.
-                    # Fetch its reply first (same request_id); a heartbeat with the
-                    # old lease would be refused as stale.
-                    unanswered = (self._pending is not None
-                                  and self._pending["command"] == "power_on")
-                if lease and not unanswered and now >= next_heartbeat:
+                    # An unanswered command may already have replaced this lease,
+                    # also when a newer target came in meanwhile. Settle that
+                    # first; a heartbeat with the old lease would be refused.
+                    unsettled = self._applied_seq != self._intent_seq
+                if lease and not unsettled and now >= next_heartbeat:
                     if self._heartbeat(lease):
                         next_heartbeat = now + HEARTBEAT_INTERVAL
                     else:
@@ -200,15 +200,22 @@ class _DragonBreathHTTP:
             # False, so go by cycle_ok, not only by exceptions.
             if cycle_ok:
                 failing_since = None
+                self._link_down = False
             else:
                 if failing_since is None:
                     failing_since = cycle_start
                 if (time.monotonic() - failing_since
                         >= DISCONNECT_AFTER_SECONDS):
+                    self._link_down = True
                     self._on_disconnect()
             fail_shift = 0 if cycle_ok else min(
                 fail_shift + 1, WRITE_BACKOFF_MAX_SHIFT)
             delay = self._poll * (1 << fail_shift)
+            if failing_since is not None and not self._link_down:
+                # Try again no later than the moment the limit is reached.
+                delay = min(delay, max(0., failing_since
+                                       + DISCONNECT_AFTER_SECONDS
+                                       - time.monotonic()))
             if self._wake.wait(timeout=delay):
                 self._wake.clear()
         # Best-effort v2 OFF from the worker. If delivery fails, heartbeats have
@@ -355,6 +362,11 @@ class _DragonBreathHTTP:
                 if pending["target"] > 0.:
                     self._desired_target = 0.
                     self._lease_id = None
+                    if self._heating_for_us(data.get("state")):
+                        # Refused, but the device still heats on our behalf (an
+                        # earlier target, or this one with its reply lost).
+                        self._intent_seq += 1
+                        self._wake.set()
                 if self._pending is pending:
                     self._pending = None
             return True
@@ -413,6 +425,7 @@ class _DragonBreathHTTP:
                         # The device still heats on our behalf under a lease we
                         # don't hold: send an OFF instead of only giving up.
                         self._intent_seq += 1
+                        self._wake.set()
                         self._pending = None
             return True
         return False
@@ -476,12 +489,20 @@ class _DragonBreathHTTP:
             if self._lease_id and not owned:
                 self._lease_id = None
                 self._desired_target = 0.
+                if self._heating_for_us(data):
+                    # Giving up control must not leave our own heat on.
+                    self._intent_seq += 1
+                    self._pending = None
+                    self._wake.set()
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 
         flat = self._flatten_state(data)
         flat["lease_owned"] = owned
         flat["countermanded"] = countermanded
+        # The event stream can stay alive while requests fail: a state from it
+        # must not undo a reported disconnect.
+        flat["link_down"] = self._link_down
         self._on_message(flat)
         return True
 
@@ -833,7 +854,7 @@ class DragonBreath:
                     self.target = 0.
                     self._external_off_lockout = True
                 continue
-            self.is_connected = True
+            self.is_connected = not data.get("link_down")
             self.protocol_error = None
             temp = data.get("temperature")
             if temp is not None:
