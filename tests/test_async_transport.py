@@ -26,6 +26,9 @@ class _MockDevice:
         self.command_delay = 0.0
         self.state_delay = 0.0
         self.command_fail_times = 0
+        self.lose_next_power_on_reply = False
+        self.state_fail_times = 0
+        self.replies = {}
         self.external_after_command_failure = False
         self.reject_next_power_on = False
         self.omit_lease_id = False
@@ -215,6 +218,10 @@ def _make_handler(dev):
             elif self.path == "/api/v2/state":
                 if dev.state_delay:
                     time.sleep(dev.state_delay)
+                if dev.state_fail_times:
+                    dev.state_fail_times -= 1
+                    self.close_connection = True
+                    return
                 self._json(200, dev.snapshot())
             elif self.path == "/api/v2/events":
                 # Force the transport's documented serialized polling fallback.
@@ -229,7 +236,18 @@ def _make_handler(dev):
             if self.path == "/api/v2/command":
                 if dev.command_delay:
                     time.sleep(dev.command_delay)
-                status, response = dev.handle_command(body)
+                # Like the firmware: a repeated request_id gets the first answer.
+                if body["request_id"] in dev.replies:
+                    status, response = dev.replies[body["request_id"]]
+                else:
+                    status, response = dev.handle_command(body)
+                    if status == 200:
+                        dev.replies[body["request_id"]] = (status, response)
+                        if (body["command"]["name"] == "power_on"
+                                and dev.lose_next_power_on_reply):
+                            dev.lose_next_power_on_reply = False
+                            self.close_connection = True
+                            return
                 self._json(status, response)
             elif self.path == "/api/v2/heartbeat":
                 state = dev.snapshot()
@@ -390,6 +408,46 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertEqual(32, len(heartbeat["lease_id"]))
         self.assertNotIn(
             "id", self.dev.snapshot()["control"]["lease"])
+
+    def _short_heartbeats(self):
+        saved = dragonbreath.HEARTBEAT_INTERVAL
+        dragonbreath.HEARTBEAT_INTERVAL = 0.0
+        self.addCleanup(setattr, dragonbreath, "HEARTBEAT_INTERVAL", saved)
+
+    def test_lost_power_on_reply_keeps_control(self):
+        # The device takes a new target and issues a new lease, but its reply is
+        # lost. The next heartbeat must not go out with the superseded lease.
+        self._short_heartbeats()
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        transport.set_target(53.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 53.0, timeout=5.0))
+        self.dev.lose_next_power_on_reply = True
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 51.0, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual(51.0, transport._desired_target)
+        self.assertEqual(self.dev.active_lease_id, transport._lease_id)
+        self.assertFalse(any(m.get("countermanded") for m in messages))
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_refused_heartbeat_turns_off_heat_we_still_own(self):
+        # The device heats for this Klipper under a lease the module doesn't
+        # know. Giving up must also switch the heater off.
+        self._short_heartbeats()
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 50.0, timeout=5.0))
+        with self.dev._lock:
+            self.dev.active_lease_id = "f" * 32
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+        self.assertEqual(0.0, transport._desired_target)
 
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []

@@ -178,7 +178,12 @@ class _DragonBreathHTTP:
                 now = time.monotonic()
                 with self._state_lock:
                     lease = self._lease_id
-                if lease and now >= next_heartbeat:
+                    # An unanswered POWER_ON may already have replaced this lease.
+                    # Fetch its reply first (same request_id); a heartbeat with the
+                    # old lease would be refused as stale.
+                    unanswered = (self._pending is not None
+                                  and self._pending["command"] == "power_on")
+                if lease and not unanswered and now >= next_heartbeat:
                     if self._heartbeat(lease):
                         next_heartbeat = now + HEARTBEAT_INTERVAL
                     else:
@@ -390,8 +395,21 @@ class _DragonBreathHTTP:
                 if self._lease_id == lease_id:
                     self._lease_id = None
                     self._desired_target = 0.
+                    if self._heating_for_us(data.get("state")):
+                        # The device still heats on our behalf under a lease we
+                        # don't hold: send an OFF instead of only giving up.
+                        self._intent_seq += 1
+                        self._pending = None
             return True
         return False
+
+    def _heating_for_us(self, state):
+        try:
+            lease = state["control"]["lease"]
+            return bool(lease.get("active")
+                        and lease.get("owner") == self._actor_id)
+        except (AttributeError, KeyError, TypeError):
+            return False
 
     # -- authoritative state + API handshake --
     def _handshake(self):
