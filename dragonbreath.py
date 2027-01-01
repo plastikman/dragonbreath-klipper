@@ -638,7 +638,11 @@ class _DragonBreathHTTP:
                               True, quiet=quiet)
             return status, json.loads(raw.decode("utf-8", "replace") or "{}")
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                raw = exc.read()
+            except Exception:
+                self._no_answer = True  # cut off after the headers
+                raise
             status = exc.code
             exc.close()
             dt_ms = (time.monotonic() - t0) * 1000.
