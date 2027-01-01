@@ -504,6 +504,16 @@ class ApiV2TransportTest(unittest.TestCase):
         self.dev.state_fail_times = 1000
         self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
 
+    def test_separate_lost_requests_are_not_added_up(self):
+        self._short_disconnect_limit(0.5)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        for _ in range(2):
+            self.dev.state_fail_times = 1
+            time.sleep(0.8)
+        self.assertEqual([], lost)
+
     def test_failing_commands_are_a_disconnect(self):
         # The command paths catch transport errors themselves. Reading the state
         # still works here, and must not restart the time limit.
