@@ -112,7 +112,7 @@ class _DragonBreathHTTP:
         self._event_thread = None
         self._event_response = None
         self._event_live = False
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._latest_state = None
         self._lease_id = None
         self._actor_id = "klippy-" + uuid.uuid4().hex[:12]
@@ -120,6 +120,7 @@ class _DragonBreathHTTP:
         self._intent_seq = 0
         self._applied_seq = -1
         self._pending = None
+        self._give_up_seq = None    # intent that is an OFF nobody asked for
         self._applied_target = None
         # Manual filtration blower (fan-only). Reactor writes _desired_fan; the
         # worker reconciles it via the idempotent, revision-free `filter` command.
@@ -218,6 +219,26 @@ class _DragonBreathHTTP:
             self._lease_id = None
         self._wake.set()
 
+    def give_up(self):
+        # Klipper's heater target was cleared without a command. Nothing may keep
+        # heating for it, but heat someone else has started is left alone.
+        with self._state_lock:
+            if self._lease_id is not None or self._desired_target > 0.:
+                self._give_up_locked()
+
+    def _give_up_locked(self, wake=True):
+        # Before anything is sent, _sync_intent looks whether the heat is ours.
+        self._lease_id = None
+        if (self._desired_target <= 0. and self._applied_seq != self._intent_seq
+                and self._give_up_seq != self._intent_seq):
+            return  # an OFF that was asked for is already on its way
+        self._desired_target = 0.
+        self._intent_seq += 1
+        self._give_up_seq = self._intent_seq
+        self._pending = None
+        if wake:
+            self._wake.set()
+
     def set_fan(self, percent):
         # Reactor-thread entry: record fan-only filtration intent, wake the worker.
         # No I/O here — same discipline as set_target (never block the reactor).
@@ -271,8 +292,18 @@ class _DragonBreathHTTP:
             seq = self._intent_seq
             desired = self._desired_target
             pending = self._pending
+            giving_up = seq == self._give_up_seq
         if seq == self._applied_seq:
             return True
+        if giving_up:
+            # An OFF also works on someone else's heat, so look first, also
+            # before each retry.
+            if not self._heating_for_us(self._get_state()):
+                self._applied_seq = seq
+                with self._state_lock:
+                    if self._pending is pending:
+                        self._pending = None
+                return True
         if pending is None or pending["seq"] != seq:
             command = "off" if desired <= 0. else "power_on"
             fields = {} if command == "off" else {"target_c": desired}
@@ -319,9 +350,12 @@ class _DragonBreathHTTP:
                         if self._pending is pending:
                             self._pending = None
                     return False
+                # Together, so that an older event can't take the lease away.
                 with self._state_lock:
                     self._lease_id = lease_id
-            self._accept_state(data.get("state"))
+                    self._accept_state(data.get("state"))
+            else:
+                self._accept_state(data.get("state"))
             self._applied_target = pending["target"]
             self._applied_seq = pending["seq"]
             with self._state_lock:
@@ -334,8 +368,8 @@ class _DragonBreathHTTP:
             self._applied_seq = pending["seq"]  # explicit rejection is terminal
             with self._state_lock:
                 if pending["target"] > 0.:
-                    self._desired_target = 0.
-                    self._lease_id = None
+                    # The device may still heat for us, for an earlier target.
+                    self._give_up_locked()
                 if self._pending is pending:
                     self._pending = None
             return True
@@ -388,10 +422,17 @@ class _DragonBreathHTTP:
         if status in (400, 403, 409):
             with self._state_lock:
                 if self._lease_id == lease_id:
-                    self._lease_id = None
-                    self._desired_target = 0.
+                    self._give_up_locked()
             return True
         return False
+
+    def _heating_for_us(self, state):
+        try:
+            lease = state["control"]["lease"]
+            return bool(lease.get("active")
+                        and lease.get("owner") == self._actor_id)
+        except (AttributeError, KeyError, TypeError):
+            return False
 
     # -- authoritative state + API handshake --
     def _handshake(self):
@@ -441,9 +482,14 @@ class _DragonBreathHTTP:
                 self._lease_id
                 and self._desired_target > 0.
                 and owner_matches)
-            if self._lease_id and not owned:
-                self._lease_id = None
-                self._desired_target = 0.
+            if old_lease and not owned:
+                self._give_up_locked()
+            elif (not old_lease and self._desired_target <= 0.
+                    and self._applied_seq == self._intent_seq
+                    and self._heating_for_us(data)):
+                # A POWER_ON we had given up on arrived late after all. No hurry:
+                # a device that refuses the OFF would be asked without a pause.
+                self._give_up_locked(wake=False)
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 
@@ -800,6 +846,7 @@ class DragonBreath:
                     self._clear_heater_target_state()
                     self.target = 0.
                     self._external_off_lockout = True
+                    self._transport.give_up()
                 continue
             self.is_connected = True
             self.protocol_error = None
@@ -840,6 +887,7 @@ class DragonBreath:
                 self._clear_heater_target_state()
                 self.target = 0.
                 self._external_off_lockout = True
+                self._transport.give_up()
 
         # Feed the heater sensor callback every cycle, on the MCU clock so
         # verify_heater compares timestamps from the right domain.
