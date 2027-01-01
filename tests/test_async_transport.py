@@ -761,6 +761,47 @@ class ApiV2TransportTest(unittest.TestCase):
                 in self.dev.requests("POST", "/api/v2/command")]
         self.assertEqual(3, sent.count("power_on"))
 
+    def test_off_pressed_after_the_conflict_is_respected(self):
+        # The OFF comes after the device has said that it heats for us, and
+        # before the target is sent again.
+        for live in (False, True):
+            with self.subTest(live_events=live):
+                self.dev.live_events = live
+                messages = []
+                transport = self.transport(on_message=messages.append)
+                self.wait_initial_off(transport)
+                self._lose_a_power_on_reply(transport, self._bump_revision)
+                accept, request = (
+                    transport._accept_state, transport._request_json)
+                refused = []
+
+                def watch(method, path, *args, **kwargs):
+                    status, data = request(method, path, *args, **kwargs)
+                    if status == 409:
+                        refused.append(data["state"])
+                    return status, data
+
+                def accept_then_off(state):
+                    result = accept(state)
+                    if refused and state is refused[0]:
+                        transport._accept_state = accept
+                        self.dev.external_off()
+                        if live:
+                            accept(self.dev.snapshot())
+                    return result
+
+                transport._request_json = watch
+                transport._accept_state = accept_then_off
+                transport.set_target(50.0)
+                self.assertTrue(_wait_until(
+                    lambda: any(m.get("protocol_error") for m in messages),
+                    timeout=5.0))
+                time.sleep(0.3)
+                self.assertEqual("off", self.dev.snapshot()["mode"])
+                self.assertEqual(0.0, transport._desired_target)
+                self.dev.live_events = False
+                transport.stop()
+
     def test_someone_elses_change_after_a_lost_reply_is_respected(self):
         def web_change():
             # The heat goes on with our lease, but no longer as we left it.

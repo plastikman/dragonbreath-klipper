@@ -345,14 +345,15 @@ class _DragonBreathHTTP:
                 and data.get("error") == "revision_conflict"
                 and self._heat_is_ours(data.get("state"))):
             # The device applied an earlier POWER_ON whose answer was lost, and
-            # nobody else has taken over. Send the target again, once, based on
-            # the state we now know.
+            # nobody else has taken over. Send the target again, once, and only
+            # for exactly this state: a later OFF or other heat must stand.
             self._accept_state(data.get("state"))
             with self._state_lock:
                 if self._pending is pending:
-                    self._pending = None
-            self._wake.set()
-            return True
+                    self._pending = dict(
+                        pending, request_id=uuid.uuid4().hex,
+                        expected_revision=int(data["state"]["state_revision"]))
+            return self._sync_intent()
         if 200 <= status < 300:
             if pending["command"] == "power_on":
                 lease_id = data.get("lease_id")
