@@ -392,261 +392,6 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertNotIn(
             "id", self.dev.snapshot()["control"]["lease"])
 
-    def _heat_to(self, transport, target):
-        self.wait_initial_off(transport)
-        transport.set_target(target)
-        self.assertTrue(_wait_until(
-            lambda: transport._applied_target == target, timeout=5.0))
-
-    def test_refused_new_target_turns_off_the_old_heat(self):
-        transport = self.transport()
-        self._heat_to(transport, 53.0)
-        original = self.dev.handle_command
-
-        def refuse(body):
-            if body["command"]["name"] == "power_on":
-                return 409, {"ok": False, "error": "revision_conflict",
-                             "state": self.dev.snapshot()}
-            return original(body)
-
-        self.dev.handle_command = refuse
-        transport.set_target(51.0)
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-        self.assertEqual(0.0, transport._desired_target)
-
-    def test_losing_control_turns_off_our_own_heat(self):
-        # Another client changes something, but the heat still runs on our lease.
-        transport = self.transport()
-        self._heat_to(transport, 50.0)
-        with self.dev._lock:
-            self.dev.state["state_revision"] += 1
-            self.dev.state["source"] = "web"
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-
-    def _someone_else_heats(self, source, owner):
-        with self.dev._lock:
-            state = self.dev.state
-            state["state_revision"] += 1
-            state["source"] = source
-            state["mode"] = "power_on"
-            state["target"]["effective_c"] = 45.0
-            state["control"]["lease"]["active"] = owner is not None
-            state["control"]["lease"]["owner"] = owner
-
-    def test_repeated_off_does_not_stop_someone_elses_heat(self):
-        # Our OFF worked but its answer is lost, and then someone starts heating.
-        for name, source, owner in (
-                ("button", "button", None), ("web", "web", "web-steve")):
-            with self.subTest(name):
-                transport = self.transport()
-                self._heat_to(transport, 50.0)
-                original = transport._send_command
-
-                def send(command, *args, **kwargs):
-                    answer = original(command, *args, **kwargs)
-                    if command == "off":
-                        transport._send_command = original
-                        self._someone_else_heats(source, owner)
-                        raise OSError("answer lost")
-                    return answer
-
-                transport._send_command = send
-                with self.dev._lock:
-                    self.dev.state["state_revision"] += 1
-                    self.dev.state["source"] = "web"
-                self.assertTrue(_wait_until(
-                    lambda: transport._send_command == original
-                    and transport._applied_seq == transport._intent_seq,
-                    timeout=5.0))
-                time.sleep(0.2)
-                self.assertEqual("power_on", self.dev.snapshot()["mode"])
-                transport.stop()
-
-    def test_waiting_target_does_not_stop_someone_elses_heat(self):
-        # Someone else starts heating while our command is under way, and a newer
-        # target is waiting when we hear about it.
-        transport = self.transport()
-        self.wait_initial_off(transport)
-        original = transport._send_command
-
-        def send(command, *args, **kwargs):
-            if command == "power_on":
-                transport._send_command = original
-                self._someone_else_heats("web", "web-steve")
-                transport.set_target(55.0)
-            return original(command, *args, **kwargs)
-
-        transport._send_command = send
-        transport.set_target(50.0)
-        self.assertTrue(_wait_until(
-            lambda: transport._send_command == original
-            and transport._applied_seq == transport._intent_seq, timeout=5.0))
-        time.sleep(0.3)
-        self.assertEqual("power_on", self.dev.snapshot()["mode"])
-        self.assertEqual(0.0, transport._desired_target)
-
-    def test_heat_that_arrives_after_giving_up_is_turned_off(self):
-        # The POWER_ON seems lost and is given up, but reaches the device later.
-        transport = self.transport()
-        self.wait_initial_off(transport)
-        original = transport._send_command
-        late = []
-
-        def send(command, *args, **kwargs):
-            if command == "power_on":
-                transport._send_command = original
-                late.append(lambda: original(command, *args, **kwargs))
-                transport.give_up()
-                raise OSError("timed out")
-            return original(command, *args, **kwargs)
-
-        transport._send_command = send
-        transport.set_target(50.0)
-        self.assertTrue(_wait_until(
-            lambda: late and transport._applied_seq == transport._intent_seq,
-            timeout=5.0))
-        self.assertEqual(200, late[0]()[0])
-        self.assertEqual("power_on", self.dev.snapshot()["mode"])
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-
-    def test_refused_off_is_not_repeated_without_a_pause(self):
-        # Someone changed the token on the device: it refuses every command.
-        transport = self.transport(poll=0.2)
-        self._heat_to(transport, 50.0)
-        self.dev.handle_command = lambda body: (
-            403, {"ok": False, "error": "auth_failed"})
-        transport.give_up()
-        before = len(self.dev.requests("POST", "/api/v2/command"))
-        time.sleep(1.0)
-        sent = len(self.dev.requests("POST", "/api/v2/command")) - before
-        self.assertGreaterEqual(sent, 2)
-        self.assertLessEqual(sent, 8)
-
-    def test_off_that_was_asked_for_is_always_sent(self):
-        # Also when the device answers a POWER_ON after the OFF was asked for.
-        transport = self.transport()
-        self.wait_initial_off(transport)
-        original = transport._send_command
-
-        def send(command, *args, **kwargs):
-            answer = original(command, *args, **kwargs)
-            if command == "power_on":
-                transport.set_target(0.0)
-            return answer
-
-        transport._send_command = send
-        transport.set_target(50.0)
-        self.assertTrue(_wait_until(
-            lambda: transport._applied_seq == transport._intent_seq,
-            timeout=5.0))
-        self.assertEqual("off", self.dev.snapshot()["mode"])
-        self.assertIsNone(transport._give_up_seq)
-
-    def test_restart_first_seen_in_the_power_on_answer(self):
-        transport = self.transport(poll=0.5)
-        self.wait_initial_off(transport)
-        time.sleep(0.6)
-        with self.dev._lock:
-            self.dev.state["boot_id"] = "f" * 32
-        transport.set_target(50.0)
-        self.assertTrue(_wait_until(
-            lambda: self.dev.requests("POST", "/api/v2/command")[-1][2][
-                "command"]["name"] == "off"
-            and transport._applied_seq == transport._intent_seq
-            and len(self.dev.requests("POST", "/api/v2/command")) >= 3,
-            timeout=5.0))
-        self.assertEqual("off", self.dev.snapshot()["mode"])
-        self.assertIsNone(transport._lease_id)
-
-    def _module(self):
-        # The Klipper side without Klipper: one heater and the state queue.
-        module = dragonbreath.DragonBreath.__new__(dragonbreath.DragonBreath)
-        heater = type("Heater", (), {"target_temp": 0.0})()
-        heater.set_temp = lambda degrees: setattr(
-            heater, "target_temp", degrees)
-        module._heater = heater
-        module._heater_set_temp_orig = heater.set_temp
-        module._lookup_heater_target = lambda: heater.target_temp
-        module._state_queue = collections.deque()
-        module._sensor = None
-        module._last_temp_time = 0.0
-        module._in_shutdown = False
-        module._external_off_lockout = False
-        module.target = 0.0
-        module._transport = self.transport(on_message=module._enqueue)
-        return module
-
-    def _klipper_target(self, module, degrees):
-        module._heater.target_temp = degrees
-        module._external_off_lockout = False
-        module.set_device_target(degrees)
-
-    def test_klipper_at_zero_means_the_device_is_off(self):
-        # Each of these clears Klipper's target although our lease is still fine.
-        def filter_on(module):
-            original = self.dev.handle_command
-
-            def busy(body):
-                if body["command"]["name"] == "filter":
-                    return 409, {"ok": False, "error": "busy",
-                                 "state": self.dev.snapshot()}
-                return original(body)
-
-            self.dev.handle_command = busy
-            module.set_fan_percent(100)
-
-        def late_reset(module):
-            module._transport._cmd_queue.append({
-                "command": "clear_fault", "request_id": "1",
-                "expected_revision": 0})
-            module._transport._wake.set()
-
-        def new_target_before_the_bad_news(module):
-            self.dev.external_off("web")
-            self.assertTrue(_wait_until(
-                lambda: module._transport._lease_id is None, timeout=5.0))
-            self._klipper_target(module, 55.0)
-            self.assertTrue(_wait_until(
-                lambda: module._transport._applied_target == 55.0,
-                timeout=5.0))
-
-        for what in (filter_on, late_reset, new_target_before_the_bad_news):
-            with self.subTest(what.__name__):
-                module = self._module()
-                transport = module._transport
-                self.wait_initial_off(transport)
-                self._klipper_target(module, 50.0)
-                self.assertTrue(_wait_until(
-                    lambda: transport._applied_target == 50.0, timeout=5.0))
-                module._reactor_poll(0.0)
-                self.assertEqual(50.0, module._heater.target_temp)
-                what(module)
-
-                def klipper_off():
-                    module._reactor_poll(0.0)
-                    return module._heater.target_temp == 0.0
-
-                self.assertTrue(_wait_until(klipper_off, timeout=5.0))
-                self.assertTrue(_wait_until(
-                    lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-                transport.stop()
-
-    def test_heat_started_by_someone_else_is_left_alone(self):
-        transport = self.transport()
-        self._heat_to(transport, 50.0)
-        with self.dev._lock:
-            self.dev.state["state_revision"] += 1
-            self.dev.state["source"] = "web"
-            self.dev.state["target"]["effective_c"] = 45.0
-            self.dev.state["control"]["lease"]["owner"] = "web-steve"
-        self.assertTrue(_wait_until(
-            lambda: transport._lease_id is None, timeout=5.0))
-        time.sleep(0.4)
-        self.assertEqual("power_on", self.dev.snapshot()["mode"])
-
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []
         transport = self.transport(on_message=messages.append)
@@ -768,6 +513,274 @@ class ApiV2TransportTest(unittest.TestCase):
         pin.last_value = 0.0
         pin.set_pwm(0.0, 1.0)
         self.assertEqual([], module.calls)
+
+    def _heat_and_settle(self, transport, target):
+        self.wait_initial_off(transport)
+        transport.set_target(target)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == target, timeout=5.0))
+
+    def test_refused_new_target_turns_off_the_old_heat(self):
+        transport = self.transport()
+        self._heat_and_settle(transport, 53.0)
+        original = self.dev.handle_command
+
+        def refuse(body):
+            if body["command"]["name"] == "power_on":
+                return 409, {"ok": False, "error": "revision_conflict",
+                             "state": self.dev.snapshot()}
+            return original(body)
+
+        self.dev.handle_command = refuse
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+        self.assertEqual(0.0, transport._desired_target)
+
+    def test_losing_control_turns_off_our_own_heat(self):
+        # Another client changes something, but the heat still runs on our lease.
+        transport = self.transport()
+        self._heat_and_settle(transport, 50.0)
+        with self.dev._lock:
+            self.dev.state["state_revision"] += 1
+            self.dev.state["source"] = "web"
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+
+    def _someone_else_heats(self, source, owner):
+        with self.dev._lock:
+            state = self.dev.state
+            state["state_revision"] += 1
+            state["source"] = source
+            state["mode"] = "power_on"
+            state["target"]["effective_c"] = 45.0
+            state["control"]["lease"]["active"] = owner is not None
+            state["control"]["lease"]["owner"] = owner
+
+    def test_repeated_off_does_not_stop_someone_elses_heat(self):
+        # Our OFF worked but its answer is lost, and then someone starts heating.
+        for name, source, owner in (
+                ("button", "button", None), ("web", "web", "web-steve")):
+            with self.subTest(name):
+                transport = self.transport()
+                self._heat_and_settle(transport, 50.0)
+                original = transport._send_command
+
+                def send(command, *args, **kwargs):
+                    answer = original(command, *args, **kwargs)
+                    if command == "off":
+                        transport._send_command = original
+                        self._someone_else_heats(source, owner)
+                        raise OSError("answer lost")
+                    return answer
+
+                transport._send_command = send
+                with self.dev._lock:
+                    self.dev.state["state_revision"] += 1
+                    self.dev.state["source"] = "web"
+                self.assertTrue(_wait_until(
+                    lambda: transport._send_command == original
+                    and transport._applied_seq == transport._intent_seq,
+                    timeout=5.0))
+                time.sleep(0.2)
+                self.assertEqual("power_on", self.dev.snapshot()["mode"])
+                transport.stop()
+
+    def test_waiting_target_does_not_stop_someone_elses_heat(self):
+        # Someone else starts heating while our command is under way, and a newer
+        # target is waiting when we hear about it.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+
+        def send(command, *args, **kwargs):
+            if command == "power_on":
+                transport._send_command = original
+                self._someone_else_heats("web", "web-steve")
+                transport.set_target(55.0)
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._send_command == original
+            and transport._applied_seq == transport._intent_seq, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+        self.assertEqual(0.0, transport._desired_target)
+
+    def test_heat_that_arrives_after_giving_up_is_turned_off(self):
+        # The POWER_ON seems lost and is given up, but reaches the device later.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+        late = []
+
+        def send(command, *args, **kwargs):
+            if command == "power_on":
+                transport._send_command = original
+                late.append(lambda: original(command, *args, **kwargs))
+                transport.give_up()
+                raise OSError("timed out")
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: late and transport._applied_seq == transport._intent_seq,
+            timeout=5.0))
+        self.assertEqual(200, late[0]()[0])
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+
+    def test_refused_off_is_not_repeated_without_a_pause(self):
+        # Someone changed the token on the device: it refuses every command.
+        transport = self.transport(poll=0.2)
+        self._heat_and_settle(transport, 50.0)
+        self.dev.handle_command = lambda body: (
+            403, {"ok": False, "error": "auth_failed"})
+        transport.give_up()
+        before = len(self.dev.requests("POST", "/api/v2/command"))
+        time.sleep(1.0)
+        sent = len(self.dev.requests("POST", "/api/v2/command")) - before
+        self.assertGreaterEqual(sent, 2)
+        self.assertLessEqual(sent, 8)
+
+    def test_off_that_was_asked_for_is_always_sent(self):
+        # Also when the device answers a POWER_ON after the OFF was asked for.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+
+        def send(command, *args, **kwargs):
+            answer = original(command, *args, **kwargs)
+            if command == "power_on":
+                transport.set_target(0.0)
+            return answer
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_seq == transport._intent_seq,
+            timeout=5.0))
+        self.assertEqual("off", self.dev.snapshot()["mode"])
+        self.assertIsNone(transport._give_up_seq)
+
+    def test_restart_first_seen_in_the_power_on_answer(self):
+        transport = self.transport(poll=0.5)
+        self.wait_initial_off(transport)
+        time.sleep(0.6)
+        with self.dev._lock:
+            self.dev.state["boot_id"] = "f" * 32
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: self.dev.requests("POST", "/api/v2/command")[-1][2][
+                "command"]["name"] == "off"
+            and transport._applied_seq == transport._intent_seq
+            and len(self.dev.requests("POST", "/api/v2/command")) >= 3,
+            timeout=5.0))
+        self.assertEqual("off", self.dev.snapshot()["mode"])
+        self.assertIsNone(transport._lease_id)
+
+    def _module(self):
+        # The Klipper side without Klipper: one heater and the state queue.
+        module = dragonbreath.DragonBreath.__new__(dragonbreath.DragonBreath)
+        heater = type("Heater", (), {"target_temp": 0.0})()
+        heater.set_temp = lambda degrees: setattr(
+            heater, "target_temp", degrees)
+        module._heater = heater
+        module._heater_set_temp_orig = heater.set_temp
+        module._lookup_heater_target = lambda: heater.target_temp
+        module._state_queue = collections.deque()
+        module._sensor = None
+        module._last_temp_time = 0.0
+        module._in_shutdown = False
+        module._external_off_lockout = False
+        module.target = 0.0
+        module._transport = self.transport(on_message=module._enqueue)
+        return module
+
+    def _klipper_target(self, module, degrees):
+        module._heater.target_temp = degrees
+        module._external_off_lockout = False
+        module.set_device_target(degrees)
+
+    def test_klipper_at_zero_means_the_device_is_off(self):
+        # Each of these clears Klipper's target although our lease is still fine.
+        def filter_on(module):
+            original = self.dev.handle_command
+
+            def busy(body):
+                if body["command"]["name"] == "filter":
+                    return 409, {"ok": False, "error": "busy",
+                                 "state": self.dev.snapshot()}
+                return original(body)
+
+            self.dev.handle_command = busy
+            module.set_fan_percent(100)
+
+        def late_reset(module):
+            module._transport._cmd_queue.append({
+                "command": "clear_fault", "request_id": "1",
+                "expected_revision": 0})
+            module._transport._wake.set()
+
+        def new_target_before_the_bad_news(module):
+            self.dev.external_off("web")
+            self.assertTrue(_wait_until(
+                lambda: module._transport._lease_id is None, timeout=5.0))
+            self._klipper_target(module, 55.0)
+            self.assertTrue(_wait_until(
+                lambda: module._transport._applied_target == 55.0,
+                timeout=5.0))
+
+        for what in (filter_on, late_reset, new_target_before_the_bad_news):
+            with self.subTest(what.__name__):
+                module = self._module()
+                transport = module._transport
+                self.wait_initial_off(transport)
+                self._klipper_target(module, 50.0)
+                self.assertTrue(_wait_until(
+                    lambda: transport._applied_target == 50.0, timeout=5.0))
+                module._reactor_poll(0.0)
+                self.assertEqual(50.0, module._heater.target_temp)
+                what(module)
+
+                def klipper_off():
+                    module._reactor_poll(0.0)
+                    return module._heater.target_temp == 0.0
+
+                self.assertTrue(_wait_until(klipper_off, timeout=5.0))
+                self.assertTrue(_wait_until(
+                    lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+                transport.stop()
+
+    def test_heat_started_by_someone_else_is_left_alone(self):
+        transport = self.transport()
+        self._heat_and_settle(transport, 50.0)
+        with self.dev._lock:
+            self.dev.state["state_revision"] += 1
+            self.dev.state["source"] = "web"
+            self.dev.state["target"]["effective_c"] = 45.0
+            self.dev.state["control"]["lease"]["owner"] = "web-steve"
+        self.assertTrue(_wait_until(
+            lambda: transport._lease_id is None, timeout=5.0))
+        time.sleep(0.4)
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+
+    def test_refused_heartbeat_turns_off_heat_that_is_still_ours(self):
+        # The device heats for this Klipper under a lease the module doesn't know.
+        saved = dragonbreath.HEARTBEAT_INTERVAL
+        dragonbreath.HEARTBEAT_INTERVAL = 0.0
+        self.addCleanup(setattr, dragonbreath, "HEARTBEAT_INTERVAL", saved)
+        transport = self.transport()
+        self._heat_and_settle(transport, 50.0)
+        with self.dev._lock:
+            self.dev.active_lease_id = "f" * 32
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+        self.assertEqual(0.0, transport._desired_target)
 
 
 if __name__ == "__main__":
