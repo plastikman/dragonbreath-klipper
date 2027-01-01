@@ -181,7 +181,7 @@ class _DragonBreathHTTP:
                     cycle_ok = False
                 if not self._sync_intent():
                     cycle_ok = False
-                # A fan command moves the revision, so a heat command that is
+                # A fan command moves the revision, so a target or OFF that is
                 # still unanswered goes first.
                 elif not self._sync_fan():
                     cycle_ok = False
