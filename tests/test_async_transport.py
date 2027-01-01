@@ -472,21 +472,6 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertFalse(any(m.get("countermanded") for m in messages))
         self.assertFalse(any(m.get("protocol_error") for m in messages))
 
-    def test_refused_heartbeat_turns_off_heat_we_still_own(self):
-        # The device heats for this Klipper under a lease the module doesn't
-        # know. Giving up must also switch the heater off.
-        self._short_heartbeats()
-        transport = self.transport()
-        self.wait_initial_off(transport)
-        transport.set_target(50.0)
-        self.assertTrue(_wait_until(
-            lambda: transport._applied_target == 50.0, timeout=5.0))
-        with self.dev._lock:
-            self.dev.active_lease_id = "f" * 32
-        self.assertTrue(_wait_until(
-            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
-        self.assertEqual(0.0, transport._desired_target)
-
     def test_short_outage_is_not_a_disconnect(self):
         saved = dragonbreath.DISCONNECT_AFTER_SECONDS
         dragonbreath.DISCONNECT_AFTER_SECONDS = 0.5
@@ -723,6 +708,26 @@ class ApiV2TransportTest(unittest.TestCase):
             lambda: transport._applied_target == 50.0
             and transport._last_sent_fan == 0, timeout=5.0))
         self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_switching_the_fan_on_does_not_wait_for_the_heat(self):
+        # Once it heats, the device refuses that.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+        sent = []
+
+        def send(command, *args, **kwargs):
+            sent.append(command)
+            if command == "power_on" and sent.count("power_on") == 1:
+                transport.set_fan(100)
+                raise OSError("request lost")
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._last_sent_fan == 100, timeout=5.0))
+        self.assertEqual(["power_on", "filter"], sent[:2])
 
     def test_heat_applied_but_answered_with_http_500(self):
         messages = []

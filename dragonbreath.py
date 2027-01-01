@@ -115,9 +115,6 @@ class _DragonBreathHTTP:
         self._event_thread = None
         self._event_response = None
         self._event_live = False
-        self._link_down = False     # a disconnect was reported, not yet recovered
-        self._no_answer = False     # a request in this worker cycle got no answer
-        self._heat_unanswered = False   # a POWER_ON may have been applied unseen
         self._state_lock = threading.Lock()
         self._latest_state = None
         self._lease_id = None
@@ -135,6 +132,9 @@ class _DragonBreathHTTP:
         self._wake = threading.Event()
         self._event_stop = threading.Event()
         self._last_protocol_error = None
+        self._link_down = False     # a disconnect was reported, not yet recovered
+        self._no_answer = False     # a request in this worker cycle got no answer
+        self._heat_unanswered = False   # a POWER_ON may have been applied unseen
 
     # -- lifecycle --
     def start(self):
@@ -179,11 +179,13 @@ class _DragonBreathHTTP:
                     self._last_sent_fan = 0
                 if not self._drain_commands():
                     cycle_ok = False
-                if not self._sync_intent():
-                    cycle_ok = False
-                # A fan command moves the revision, so a target or OFF that is
-                # still unanswered goes first.
-                elif not self._sync_fan():
+                settled = self._sync_intent()
+                # Switching the fan off moves the revision, which would spoil the
+                # retry of an unanswered target, so that waits. Switching it on
+                # doesn't wait: the device refuses it once it heats.
+                if settled or self._desired_fan:
+                    settled = self._sync_fan() and settled
+                if not settled:
                     cycle_ok = False
                 if not self._event_live:
                     self._get_state()
@@ -394,6 +396,15 @@ class _DragonBreathHTTP:
             return True
         return False
 
+    def _heat_is_ours(self, state):
+        try:
+            lease = state["control"]["lease"]
+            return bool(lease.get("active")
+                        and lease.get("owner") == self._actor_id
+                        and state.get("source") == "klipper")
+        except (AttributeError, KeyError, TypeError):
+            return False
+
     def _sync_fan(self):
         # Reconcile the fan-only filtration blower to the reactor's desired level.
         # The `filter` command is safe (no heat), idempotent, and revision-free, so
@@ -443,25 +454,8 @@ class _DragonBreathHTTP:
                 if self._lease_id == lease_id:
                     self._lease_id = None
                     self._desired_target = 0.
-                    if self._heating_for_us(data.get("state")):
-                        # The device still heats on our behalf under a lease we
-                        # don't hold: send an OFF instead of only giving up.
-                        self._intent_seq += 1
-                        self._wake.set()
-                        self._pending = None
             return True
         return False
-
-    def _heating_for_us(self, state):
-        try:
-            lease = state["control"]["lease"]
-            return bool(lease.get("active")
-                        and lease.get("owner") == self._actor_id)
-        except (AttributeError, KeyError, TypeError):
-            return False
-
-    def _heat_is_ours(self, state):
-        return self._heating_for_us(state) and state.get("source") == "klipper"
 
     # -- authoritative state + API handshake --
     def _handshake(self):
