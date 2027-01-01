@@ -512,6 +512,19 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertTrue(_wait_until(
             lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
 
+    def test_refused_off_is_not_repeated_without_a_pause(self):
+        # Someone changed the token on the device: it refuses every command.
+        transport = self.transport(poll=0.2)
+        self._heat_to(transport, 50.0)
+        self.dev.handle_command = lambda body: (
+            403, {"ok": False, "error": "auth_failed"})
+        transport.give_up()
+        before = len(self.dev.requests("POST", "/api/v2/command"))
+        time.sleep(1.0)
+        sent = len(self.dev.requests("POST", "/api/v2/command")) - before
+        self.assertGreaterEqual(sent, 2)
+        self.assertLessEqual(sent, 8)
+
     def test_off_that_was_asked_for_is_always_sent(self):
         # Also when the device answers a POWER_ON after the OFF was asked for.
         transport = self.transport()

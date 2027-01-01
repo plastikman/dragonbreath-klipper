@@ -226,7 +226,7 @@ class _DragonBreathHTTP:
             if self._lease_id is not None or self._desired_target > 0.:
                 self._give_up_locked()
 
-    def _give_up_locked(self):
+    def _give_up_locked(self, wake=True):
         # Before anything is sent, _sync_intent looks whether the heat is ours.
         self._lease_id = None
         if (self._desired_target <= 0. and self._applied_seq != self._intent_seq
@@ -236,7 +236,8 @@ class _DragonBreathHTTP:
         self._intent_seq += 1
         self._give_up_seq = self._intent_seq
         self._pending = None
-        self._wake.set()
+        if wake:
+            self._wake.set()
 
     def set_fan(self, percent):
         # Reactor-thread entry: record fan-only filtration intent, wake the worker.
@@ -486,8 +487,9 @@ class _DragonBreathHTTP:
             elif (not old_lease and self._desired_target <= 0.
                     and self._applied_seq == self._intent_seq
                     and self._heating_for_us(data)):
-                # A POWER_ON we had given up on arrived late after all.
-                self._give_up_locked()
+                # A POWER_ON we had given up on arrived late after all. No hurry:
+                # a device that refuses the OFF would be asked without a pause.
+                self._give_up_locked(wake=False)
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 
