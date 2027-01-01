@@ -227,6 +227,7 @@ class _DragonBreathHTTP:
                 self._give_up_locked()
 
     def _give_up_locked(self):
+        # Before anything is sent, _sync_intent looks whether the heat is ours.
         self._lease_id = None
         if (self._desired_target <= 0. and self._applied_seq != self._intent_seq
                 and self._give_up_seq != self._intent_seq):
@@ -366,12 +367,8 @@ class _DragonBreathHTTP:
             self._applied_seq = pending["seq"]  # explicit rejection is terminal
             with self._state_lock:
                 if pending["target"] > 0.:
-                    if self._heating_for_us(data.get("state")):
-                        # Refused, but the device still heats on our lease (for
-                        # an earlier target): turn that off as well.
-                        self._give_up_locked()
-                    self._desired_target = 0.
-                    self._lease_id = None
+                    # The device may still heat for us, for an earlier target.
+                    self._give_up_locked()
                 if self._pending is pending:
                     self._pending = None
             return True
@@ -424,8 +421,7 @@ class _DragonBreathHTTP:
         if status in (400, 403, 409):
             with self._state_lock:
                 if self._lease_id == lease_id:
-                    self._lease_id = None
-                    self._desired_target = 0.
+                    self._give_up_locked()
             return True
         return False
 
@@ -486,11 +482,12 @@ class _DragonBreathHTTP:
                 and self._desired_target > 0.
                 and owner_matches)
             if old_lease and not owned:
-                if self._heating_for_us(data):
-                    # Giving up control must not leave our own heat on.
-                    self._give_up_locked()
-                self._lease_id = None
-                self._desired_target = 0.
+                self._give_up_locked()
+            elif (not old_lease and self._desired_target <= 0.
+                    and self._applied_seq == self._intent_seq
+                    and self._heating_for_us(data)):
+                # A POWER_ON we had given up on arrived late after all.
+                self._give_up_locked()
             self._latest_state = data
             countermanded = bool(old_lease and not owned)
 

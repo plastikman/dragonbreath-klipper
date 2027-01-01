@@ -464,6 +464,54 @@ class ApiV2TransportTest(unittest.TestCase):
                 self.assertEqual("power_on", self.dev.snapshot()["mode"])
                 transport.stop()
 
+    def test_waiting_target_does_not_stop_someone_elses_heat(self):
+        # Someone else starts heating while our command is under way, and a newer
+        # target is waiting when we hear about it.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+
+        def send(command, *args, **kwargs):
+            if command == "power_on":
+                transport._send_command = original
+                self._someone_else_heats("web", "web-steve")
+                transport.set_target(55.0)
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._send_command == original
+            and transport._applied_seq == transport._intent_seq, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+        self.assertEqual(0.0, transport._desired_target)
+
+    def test_heat_that_arrives_after_giving_up_is_turned_off(self):
+        # The POWER_ON seems lost and is given up, but reaches the device later.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+        late = []
+
+        def send(command, *args, **kwargs):
+            if command == "power_on":
+                transport._send_command = original
+                late.append(lambda: original(command, *args, **kwargs))
+                transport.give_up()
+                raise OSError("timed out")
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: late and transport._applied_seq == transport._intent_seq,
+            timeout=5.0))
+        self.assertEqual(200, late[0]()[0])
+        self.assertEqual("power_on", self.dev.snapshot()["mode"])
+        self.assertTrue(_wait_until(
+            lambda: self.dev.snapshot()["mode"] == "off", timeout=5.0))
+
     def test_off_that_was_asked_for_is_always_sent(self):
         # Also when the device answers a POWER_ON after the OFF was asked for.
         transport = self.transport()
