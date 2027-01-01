@@ -85,6 +85,9 @@ SSE_BACKOFF_MAX_SHIFT = 6
 SSE_BACKOFF_MAX_SECONDS = 30.
 API_VERSION = 2
 HEARTBEAT_INTERVAL = 30.
+# Report "disconnected" once requests have kept failing for this long. A single
+# lost request (it times out after 4 s) is retried first.
+DISCONNECT_AFTER_SECONDS = 12.
 
 
 # ─── DragonBreath HTTP transport ────────────────────────────────────────────────
@@ -129,6 +132,9 @@ class _DragonBreathHTTP:
         self._wake = threading.Event()
         self._event_stop = threading.Event()
         self._last_protocol_error = None
+        self._link_down = False     # a disconnect was reported, not yet recovered
+        self._no_answer = False     # a request in this worker cycle got no answer
+        self._heat_unanswered = False   # a POWER_ON may have been applied unseen
 
     # -- lifecycle --
     def start(self):
@@ -156,8 +162,12 @@ class _DragonBreathHTTP:
     def _run(self):
         fail_shift = 0
         next_heartbeat = 0.
+        failing_since = None
         while self._running:
             cycle_ok = True
+            link_ok = True
+            self._no_answer = False
+            cycle_start = time.monotonic()
             try:
                 if self._latest_state is None:
                     self._handshake()
@@ -169,27 +179,53 @@ class _DragonBreathHTTP:
                     self._last_sent_fan = 0
                 if not self._drain_commands():
                     cycle_ok = False
-                if not self._sync_intent():
-                    cycle_ok = False
-                if not self._sync_fan():
+                settled = self._sync_intent()
+                # Switching the fan off moves the revision, which would spoil the
+                # retry of an unanswered target, so that waits. Switching it on
+                # doesn't wait: the device refuses it once it heats.
+                if settled or self._desired_fan:
+                    settled = self._sync_fan() and settled
+                if not settled:
                     cycle_ok = False
                 if not self._event_live:
                     self._get_state()
                 now = time.monotonic()
                 with self._state_lock:
                     lease = self._lease_id
-                if lease and now >= next_heartbeat:
+                    # An unanswered command may already have replaced this lease,
+                    # also when a newer target came in meanwhile. Settle that
+                    # first; a heartbeat with the old lease would be refused.
+                    unsettled = self._applied_seq != self._intent_seq
+                if lease and not unsettled and now >= next_heartbeat:
                     if self._heartbeat(lease):
                         next_heartbeat = now + HEARTBEAT_INTERVAL
                     else:
                         cycle_ok = False
             except Exception as exc:
                 logger.debug("dragonbreath: worker cycle error: %s", exc)
-                self._on_disconnect()
-                cycle_ok = False
+                cycle_ok = link_ok = False
+            # The command paths catch their own transport errors, so exceptions
+            # alone don't tell. A command refused with HTTP 500 is an answer.
+            if link_ok and not self._no_answer:
+                failing_since = None
+                if self._link_down:
+                    self._link_down = False
+                    self._accept_state(self._latest_state)  # report it now
+            else:
+                if failing_since is None:
+                    failing_since = cycle_start
+                if (time.monotonic() - failing_since
+                        >= DISCONNECT_AFTER_SECONDS):
+                    self._link_down = True
+                    self._on_disconnect()
             fail_shift = 0 if cycle_ok else min(
                 fail_shift + 1, WRITE_BACKOFF_MAX_SHIFT)
             delay = self._poll * (1 << fail_shift)
+            if failing_since is not None and not self._link_down:
+                # Try again no later than the moment the limit is reached.
+                delay = min(delay, max(0., failing_since
+                                       + DISCONNECT_AFTER_SECONDS
+                                       - time.monotonic()))
             if self._wake.wait(timeout=delay):
                 self._wake.clear()
         # Best-effort v2 OFF from the worker. If delivery fails, heartbeats have
@@ -300,7 +336,26 @@ class _DragonBreathHTTP:
                 pending["expected_revision"],
                 pending["request_id"])
         except Exception:
+            if pending["command"] == "power_on":
+                self._heat_unanswered = True
             return False  # retry the same request_id: firmware replay is idempotent
+        # A server error doesn't tell whether the command was applied either.
+        unanswered = self._heat_unanswered
+        self._heat_unanswered = (pending["command"] == "power_on"
+                                 and status >= 500)
+        if (unanswered and pending["command"] == "power_on" and status == 409
+                and data.get("error") == "revision_conflict"
+                and self._heat_is_ours(data.get("state"))):
+            # The device applied an earlier POWER_ON whose answer was lost, and
+            # nobody else has taken over. Send the target again, once, and only
+            # for exactly this state: a later OFF or other heat must stand.
+            self._accept_state(data.get("state"))
+            with self._state_lock:
+                if self._pending is pending:
+                    self._pending = dict(
+                        pending, request_id=uuid.uuid4().hex,
+                        expected_revision=int(data["state"]["state_revision"]))
+            return self._sync_intent()
         if 200 <= status < 300:
             if pending["command"] == "power_on":
                 lease_id = data.get("lease_id")
@@ -340,6 +395,15 @@ class _DragonBreathHTTP:
                     self._pending = None
             return True
         return False
+
+    def _heat_is_ours(self, state):
+        try:
+            lease = state["control"]["lease"]
+            return bool(lease.get("active")
+                        and lease.get("owner") == self._actor_id
+                        and state.get("source") == "klipper")
+        except (AttributeError, KeyError, TypeError):
+            return False
 
     def _sync_fan(self):
         # Reconcile the fan-only filtration blower to the reactor's desired level.
@@ -450,6 +514,9 @@ class _DragonBreathHTTP:
         flat = self._flatten_state(data)
         flat["lease_owned"] = owned
         flat["countermanded"] = countermanded
+        # The event stream can stay alive while requests fail: a state from it
+        # must not undo a reported disconnect.
+        flat["link_down"] = self._link_down
         self._on_message(flat)
         return True
 
@@ -566,7 +633,11 @@ class _DragonBreathHTTP:
                               True, quiet=quiet)
             return status, json.loads(raw.decode("utf-8", "replace") or "{}")
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                raw = exc.read()
+            except Exception:
+                self._no_answer = True  # cut off after the headers
+                raise
             status = exc.code
             exc.close()
             dt_ms = (time.monotonic() - t0) * 1000.
@@ -577,6 +648,9 @@ class _DragonBreathHTTP:
             except ValueError:
                 data = {}
             return status, data
+        except Exception:
+            self._no_answer = True
+            raise
 
     def _log_latency(self, method, path, dt_ms, ok, quiet=False):
         # A slow request is always worth a WARN — it is exactly the latency that
@@ -801,7 +875,7 @@ class DragonBreath:
                     self.target = 0.
                     self._external_off_lockout = True
                 continue
-            self.is_connected = True
+            self.is_connected = not data.get("link_down")
             self.protocol_error = None
             temp = data.get("temperature")
             if temp is not None:

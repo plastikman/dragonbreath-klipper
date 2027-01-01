@@ -1,5 +1,6 @@
 """DragonBreath API v2 transport tests (stdlib only)."""
 
+import collections
 import json
 import os
 import sys
@@ -26,6 +27,12 @@ class _MockDevice:
         self.command_delay = 0.0
         self.state_delay = 0.0
         self.command_fail_times = 0
+        self.lose_next_power_on_reply = False
+        self.state_fail_times = 0
+        self.drop_commands = False
+        self.cut_off_commands = False
+        self.live_events = False
+        self.replies = {}
         self.external_after_command_failure = False
         self.reject_next_power_on = False
         self.omit_lease_id = False
@@ -215,8 +222,26 @@ def _make_handler(dev):
             elif self.path == "/api/v2/state":
                 if dev.state_delay:
                     time.sleep(dev.state_delay)
+                if dev.state_fail_times:
+                    dev.state_fail_times -= 1
+                    self.close_connection = True
+                    return
                 self._json(200, dev.snapshot())
             elif self.path == "/api/v2/events":
+                if dev.live_events:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        while dev.live_events:
+                            self.wfile.write(b"data: " + json.dumps(
+                                dev.snapshot()).encode() + b"\n\n")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
                 # Force the transport's documented serialized polling fallback.
                 self._json(503, {"error": "busy"})
             else:
@@ -229,7 +254,38 @@ def _make_handler(dev):
             if self.path == "/api/v2/command":
                 if dev.command_delay:
                     time.sleep(dev.command_delay)
-                status, response = dev.handle_command(body)
+                if dev.cut_off_commands:
+                    self.send_response(409)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                if dev.drop_commands:
+                    self.close_connection = True
+                    return
+                # Like the firmware: a repeated request_id gets the first answer,
+                # but only while nothing else has changed the state. OFF and
+                # filter are simply carried out again.
+                if body["request_id"] in dev.replies:
+                    status, response = dev.replies[body["request_id"]]
+                    state = dev.snapshot()
+                    if (response["state"]["state_revision"]
+                            != state["state_revision"]):
+                        status, response = 409, {
+                            "ok": False,
+                            "error": "revision_conflict",
+                            "state": state,
+                        }
+                else:
+                    status, response = dev.handle_command(body)
+                    if (status == 200 and body["command"]["name"]
+                            not in ("off", "filter")):
+                        dev.replies[body["request_id"]] = (status, response)
+                        if (body["command"]["name"] == "power_on"
+                                and dev.lose_next_power_on_reply):
+                            dev.lose_next_power_on_reply = False
+                            self.close_connection = True
+                            return
                 self._json(status, response)
             elif self.path == "/api/v2/heartbeat":
                 state = dev.snapshot()
@@ -390,6 +446,449 @@ class ApiV2TransportTest(unittest.TestCase):
         self.assertEqual(32, len(heartbeat["lease_id"]))
         self.assertNotIn(
             "id", self.dev.snapshot()["control"]["lease"])
+
+    def _short_heartbeats(self):
+        saved = dragonbreath.HEARTBEAT_INTERVAL
+        dragonbreath.HEARTBEAT_INTERVAL = 0.0
+        self.addCleanup(setattr, dragonbreath, "HEARTBEAT_INTERVAL", saved)
+
+    def test_lost_power_on_reply_keeps_control(self):
+        # The device takes a new target and issues a new lease, but its reply is
+        # lost. The next heartbeat must not go out with the superseded lease.
+        self._short_heartbeats()
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        transport.set_target(53.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 53.0, timeout=5.0))
+        self.dev.lose_next_power_on_reply = True
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 51.0, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual(51.0, transport._desired_target)
+        self.assertEqual(self.dev.active_lease_id, transport._lease_id)
+        self.assertFalse(any(m.get("countermanded") for m in messages))
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_short_outage_is_not_a_disconnect(self):
+        saved = dragonbreath.DISCONNECT_AFTER_SECONDS
+        dragonbreath.DISCONNECT_AFTER_SECONDS = 0.5
+        self.addCleanup(
+            setattr, dragonbreath, "DISCONNECT_AFTER_SECONDS", saved)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        self.dev.state_fail_times = 1
+        self.assertTrue(_wait_until(
+            lambda: self.dev.state_fail_times == 0, timeout=5.0))
+        time.sleep(0.3)
+        self.assertEqual([], lost)
+        # Failing for longer than the limit is still reported.
+        self.dev.state_fail_times = 1000
+        self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+
+    def test_separate_lost_requests_are_not_added_up(self):
+        self._short_disconnect_limit(0.5)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        for _ in range(2):
+            self.dev.state_fail_times = 1
+            time.sleep(0.8)
+        self.assertEqual([], lost)
+
+    def test_failing_commands_are_a_disconnect(self):
+        # The command paths catch transport errors themselves. Reading the state
+        # still works here, and must not restart the time limit.
+        saved = dragonbreath.DISCONNECT_AFTER_SECONDS
+        dragonbreath.DISCONNECT_AFTER_SECONDS = 0.5
+        self.addCleanup(
+            setattr, dragonbreath, "DISCONNECT_AFTER_SECONDS", saved)
+        for name, send in (
+                ("target", lambda t: t.set_target(50.0)),
+                ("fan", lambda t: t.set_fan(40)),
+                ("queued command", lambda t: t.reset_fault())):
+            with self.subTest(name):
+                lost = []
+                self.dev.drop_commands = False
+                transport = self.transport(
+                    on_disconnect=lambda: lost.append(time.monotonic()))
+                self.wait_initial_off(transport)
+                self.dev.drop_commands = True
+                started = time.monotonic()
+                send(transport)
+                self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+                self.assertGreaterEqual(lost[0] - started, 0.4)
+                # Once commands get through again, no more is reported.
+                self.dev.drop_commands = False
+                self.assertTrue(_wait_until(
+                    lambda: not transport._cmd_queue
+                    and transport._applied_seq == transport._intent_seq
+                    and transport._last_sent_fan == transport._desired_fan,
+                    timeout=5.0))
+                time.sleep(0.3)
+                count = len(lost)
+                time.sleep(0.6)
+                self.assertEqual(count, len(lost))
+                transport.stop()
+
+    def _short_disconnect_limit(self, seconds=0.5):
+        saved = dragonbreath.DISCONNECT_AFTER_SECONDS
+        dragonbreath.DISCONNECT_AFTER_SECONDS = seconds
+        self.addCleanup(
+            setattr, dragonbreath, "DISCONNECT_AFTER_SECONDS", saved)
+
+    def _heat_to(self, transport, target):
+        self.wait_initial_off(transport)
+        transport.set_target(target)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == target, timeout=5.0))
+
+    def test_live_events_do_not_undo_a_disconnect(self):
+        self._short_disconnect_limit()
+        self.dev.live_events = True
+        self.addCleanup(setattr, self.dev, "live_events", False)
+        module = dragonbreath.DragonBreath.__new__(dragonbreath.DragonBreath)
+        module._state_queue = collections.deque()
+        module._sensor = None
+        module._lookup_heater_target = lambda: None
+        module.target = 0.
+        module.is_connected = False
+        transport = self.transport(
+            on_message=module._enqueue, on_disconnect=module._on_disconnect)
+
+        def connected():
+            module._reactor_poll(0.)
+            return module.is_connected
+
+        self.wait_initial_off(transport)
+        self.assertTrue(_wait_until(
+            lambda: transport._event_live and connected(), timeout=5.0))
+        self.dev.drop_commands = True
+        transport.set_fan(40)
+        self.assertTrue(_wait_until(lambda: not connected(), timeout=5.0))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            self.assertFalse(connected())
+            time.sleep(0.01)
+        self.dev.drop_commands = False
+        self.assertTrue(_wait_until(connected, timeout=5.0))
+
+    def test_disconnect_is_reported_when_the_limit_is_reached(self):
+        # The retries come after 0.8 s and 1.6 s more here; the report must not
+        # wait for the second one.
+        self._short_disconnect_limit(1.0)
+        lost = []
+        transport = self.transport(
+            poll=0.4, on_disconnect=lambda: lost.append(time.monotonic()))
+        self.wait_initial_off(transport)
+        self.dev.state_fail_times = 1000
+        self.assertTrue(_wait_until(
+            lambda: self.dev.state_fail_times < 1000, timeout=5.0))
+        started = time.monotonic()
+        self.assertTrue(_wait_until(lambda: bool(lost), timeout=8.0))
+        self.assertLess(lost[0] - started, 1.8)
+
+    def test_new_target_after_a_lost_reply_is_applied(self):
+        # The device has replaced the lease, and a newer target comes in before
+        # the lost reply is fetched. The old lease must not be used.
+        self._short_heartbeats()
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self._heat_to(transport, 53.0)
+        original = transport._send_command
+
+        def send(command, fields, *args, **kwargs):
+            try:
+                return original(command, fields, *args, **kwargs)
+            except Exception:
+                if fields.get("target_c") == 51.0:
+                    transport.set_target(52.0)
+                raise
+
+        transport._send_command = send
+        self.dev.lose_next_power_on_reply = True
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 52.0, timeout=5.0))
+        self.assertEqual(52.0, transport._desired_target)
+        self.assertEqual(52.0, self.dev.snapshot()["target"]["effective_c"])
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def _lose_a_power_on_reply(self, transport, then):
+        # The next POWER_ON is applied but not answered; `then` runs before the
+        # retry.
+        original = transport._send_command
+
+        def send(command, *args, **kwargs):
+            try:
+                return original(command, *args, **kwargs)
+            except Exception:
+                if command == "power_on":
+                    transport._send_command = original
+                    then()
+                raise
+
+        transport._send_command = send
+        self.dev.lose_next_power_on_reply = True
+
+    def _bump_revision(self):
+        with self.dev._lock:
+            self.dev.state["state_revision"] += 1
+
+    def test_lost_reply_and_a_changed_revision_keep_the_heat(self):
+        # For example the automatic filter starts before the retry. The device
+        # refuses the retry, but it still heats for us.
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        self._lose_a_power_on_reply(transport, self._bump_revision)
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 50.0, timeout=5.0))
+        self.assertEqual(50.0, transport._desired_target)
+        self.assertEqual(self.dev.active_lease_id, transport._lease_id)
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_new_target_during_an_outage_is_applied(self):
+        # The state can't be read either, so the new target goes out with an old
+        # revision.
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self._heat_to(transport, 53.0)
+
+        def then():
+            self.dev.state_fail_times = 2
+            transport.set_target(52.0)
+
+        self._lose_a_power_on_reply(transport, then)
+        transport.set_target(51.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 52.0, timeout=5.0))
+        self.assertEqual(52.0, self.dev.snapshot()["target"]["effective_c"])
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_lost_reply_and_a_fan_change_keep_the_heat(self):
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        transport.set_fan(100)
+        self.assertTrue(_wait_until(
+            lambda: transport._last_sent_fan == 100, timeout=5.0))
+        self._lose_a_power_on_reply(transport, lambda: transport.set_fan(0))
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 50.0
+            and transport._last_sent_fan == 0, timeout=5.0))
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_unanswered_heat_goes_before_a_fan_change(self):
+        # The POWER_ON doesn't even arrive. Sending the fan change first would
+        # make its retry invalid.
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        transport.set_fan(100)
+        self.assertTrue(_wait_until(
+            lambda: transport._last_sent_fan == 100, timeout=5.0))
+        original = transport._send_command
+
+        def send(command, *args, **kwargs):
+            if command == "power_on":
+                transport._send_command = original
+                transport.set_fan(0)
+                raise OSError("request lost")
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 50.0
+            and transport._last_sent_fan == 0, timeout=5.0))
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_switching_the_fan_on_does_not_wait_for_the_heat(self):
+        # Once it heats, the device refuses that.
+        transport = self.transport()
+        self.wait_initial_off(transport)
+        original = transport._send_command
+        sent = []
+
+        def send(command, *args, **kwargs):
+            sent.append(command)
+            if command == "power_on" and sent.count("power_on") == 1:
+                transport.set_fan(100)
+                raise OSError("request lost")
+            return original(command, *args, **kwargs)
+
+        transport._send_command = send
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._last_sent_fan == 100, timeout=5.0))
+        self.assertEqual(["power_on", "filter"], sent[:2])
+
+    def test_heat_applied_but_answered_with_http_500(self):
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+        original = self.dev.handle_command
+
+        def handle(body):
+            answer = original(body)
+            if body["command"]["name"] == "power_on":
+                self.dev.handle_command = original
+                return 500, {"error": "internal"}
+            return answer
+
+        self.dev.handle_command = handle
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: transport._applied_target == 50.0, timeout=5.0))
+        self.assertEqual(self.dev.active_lease_id, transport._lease_id)
+        self.assertFalse(any(m.get("protocol_error") for m in messages))
+
+    def test_target_is_sent_again_only_once_after_a_conflict(self):
+        messages = []
+        transport = self.transport(on_message=messages.append)
+        self.wait_initial_off(transport)
+
+        def then():
+            self._bump_revision()
+            original = self.dev.handle_command
+
+            def refuse(body):
+                if body["command"]["name"] == "power_on":
+                    return 409, {"ok": False, "error": "revision_conflict",
+                                 "state": self.dev.snapshot()}
+                return original(body)
+
+            self.dev.handle_command = refuse
+
+        self._lose_a_power_on_reply(transport, then)
+        transport.set_target(50.0)
+        self.assertTrue(_wait_until(
+            lambda: any(m.get("protocol_error") for m in messages),
+            timeout=5.0))
+        time.sleep(0.3)
+        sent = [body["command"]["name"] for _, _, body
+                in self.dev.requests("POST", "/api/v2/command")]
+        self.assertEqual(3, sent.count("power_on"))
+
+    def test_off_pressed_after_the_conflict_is_respected(self):
+        # The OFF comes after the device has said that it heats for us, and
+        # before the target is sent again.
+        for live in (False, True):
+            with self.subTest(live_events=live):
+                self.dev.live_events = live
+                messages = []
+                transport = self.transport(on_message=messages.append)
+                self.wait_initial_off(transport)
+                self._lose_a_power_on_reply(transport, self._bump_revision)
+                accept, request = (
+                    transport._accept_state, transport._request_json)
+                refused = []
+
+                def watch(method, path, *args, **kwargs):
+                    status, data = request(method, path, *args, **kwargs)
+                    if status == 409:
+                        refused.append(data["state"])
+                    return status, data
+
+                def accept_then_off(state):
+                    result = accept(state)
+                    if refused and state is refused[0]:
+                        transport._accept_state = accept
+                        self.dev.external_off()
+                        if live:
+                            accept(self.dev.snapshot())
+                    return result
+
+                transport._request_json = watch
+                transport._accept_state = accept_then_off
+                transport.set_target(50.0)
+                self.assertTrue(_wait_until(
+                    lambda: any(m.get("protocol_error") for m in messages),
+                    timeout=5.0))
+                time.sleep(0.3)
+                self.assertEqual("off", self.dev.snapshot()["mode"])
+                self.assertEqual(0.0, transport._desired_target)
+                self.dev.live_events = False
+                transport.stop()
+
+    def test_someone_elses_change_after_a_lost_reply_is_respected(self):
+        def web_change():
+            # The heat goes on with our lease, but no longer as we left it.
+            with self.dev._lock:
+                self.dev.state["state_revision"] += 1
+                self.dev.state["source"] = "web"
+
+        def web_heat():
+            with self.dev._lock:
+                state = self.dev.state
+                state["state_revision"] += 1
+                state["source"] = "web"
+                state["target"]["effective_c"] = 45.0
+                state["control"]["lease"]["owner"] = "web-steve"
+
+        for name, then in (("off", self.dev.external_off),
+                           ("heat", web_heat), ("change", web_change)):
+            with self.subTest(name):
+                messages = []
+                transport = self.transport(on_message=messages.append)
+                self.wait_initial_off(transport)
+                self._lose_a_power_on_reply(transport, then)
+                transport.set_target(50.0)
+                self.assertTrue(_wait_until(
+                    lambda: any(m.get("protocol_error") for m in messages),
+                    timeout=5.0))
+                time.sleep(0.3)
+                self.assertEqual(0.0, transport._desired_target)
+                if name == "heat":
+                    self.assertEqual("power_on", self.dev.snapshot()["mode"])
+                sent = [body["command"]["name"] for _, _, body
+                        in self.dev.requests("POST", "/api/v2/command")]
+                self.assertEqual(2, sent.count("power_on"))
+                transport.stop()
+                with self.dev._lock:
+                    del self.dev._requests[:]
+
+    def test_a_refusal_with_http_500_is_not_a_disconnect(self):
+        self._short_disconnect_limit(0.3)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        self.dev.command_fail_times = 1000
+        transport.reset_fault()
+        self.assertTrue(_wait_until(
+            lambda: self.dev.command_fail_times < 995, timeout=5.0))
+        self.assertEqual([], lost)
+        self.dev.command_fail_times = 0
+
+    def test_answers_that_are_cut_off_are_a_disconnect(self):
+        self._short_disconnect_limit(0.3)
+        lost = []
+        transport = self.transport(on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        self.dev.cut_off_commands = True
+        transport.set_fan(40)
+        self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+
+    def test_recovery_is_reported_at_once(self):
+        self._short_disconnect_limit(0.3)
+        lost, messages = [], []
+        transport = self.transport(
+            poll=1.0, on_message=messages.append,
+            on_disconnect=lambda: lost.append(1))
+        self.wait_initial_off(transport)
+        self.dev.state_fail_times = 1000
+        self.assertTrue(_wait_until(lambda: bool(lost), timeout=5.0))
+        del messages[:]
+        self.dev.state_fail_times = 0
+        self.assertTrue(_wait_until(lambda: bool(messages), timeout=5.0))
+        time.sleep(0.3)
+        self.assertFalse(messages[-1]["link_down"])
 
     def test_missing_private_lease_fails_safe_and_commands_off(self):
         messages = []
