@@ -116,6 +116,8 @@ class _DragonBreathHTTP:
         self._event_response = None
         self._event_live = False
         self._link_down = False     # a disconnect was reported, not yet recovered
+        self._no_answer = False     # a request in this worker cycle got no answer
+        self._heat_unanswered = False   # a POWER_ON may have been applied unseen
         self._state_lock = threading.Lock()
         self._latest_state = None
         self._lease_id = None
@@ -163,6 +165,8 @@ class _DragonBreathHTTP:
         failing_since = None
         while self._running:
             cycle_ok = True
+            link_ok = True
+            self._no_answer = False
             cycle_start = time.monotonic()
             try:
                 if self._latest_state is None:
@@ -177,7 +181,9 @@ class _DragonBreathHTTP:
                     cycle_ok = False
                 if not self._sync_intent():
                     cycle_ok = False
-                if not self._sync_fan():
+                # A fan command moves the revision, so a heat command that is
+                # still unanswered goes first.
+                elif not self._sync_fan():
                     cycle_ok = False
                 if not self._event_live:
                     self._get_state()
@@ -195,12 +201,14 @@ class _DragonBreathHTTP:
                         cycle_ok = False
             except Exception as exc:
                 logger.debug("dragonbreath: worker cycle error: %s", exc)
-                cycle_ok = False
-            # The command paths catch their own transport errors and return
-            # False, so go by cycle_ok, not only by exceptions.
-            if cycle_ok:
+                cycle_ok = link_ok = False
+            # The command paths catch their own transport errors, so exceptions
+            # alone don't tell. A command refused with HTTP 500 is an answer.
+            if link_ok and not self._no_answer:
                 failing_since = None
-                self._link_down = False
+                if self._link_down:
+                    self._link_down = False
+                    self._accept_state(self._latest_state)  # report it now
             else:
                 if failing_since is None:
                     failing_since = cycle_start
@@ -326,7 +334,25 @@ class _DragonBreathHTTP:
                 pending["expected_revision"],
                 pending["request_id"])
         except Exception:
+            if pending["command"] == "power_on":
+                self._heat_unanswered = True
             return False  # retry the same request_id: firmware replay is idempotent
+        # A server error doesn't tell whether the command was applied either.
+        unanswered = self._heat_unanswered
+        self._heat_unanswered = (pending["command"] == "power_on"
+                                 and status >= 500)
+        if (unanswered and pending["command"] == "power_on" and status == 409
+                and data.get("error") == "revision_conflict"
+                and self._heat_is_ours(data.get("state"))):
+            # The device applied an earlier POWER_ON whose answer was lost, and
+            # nobody else has taken over. Send the target again, once, based on
+            # the state we now know.
+            self._accept_state(data.get("state"))
+            with self._state_lock:
+                if self._pending is pending:
+                    self._pending = None
+            self._wake.set()
+            return True
         if 200 <= status < 300:
             if pending["command"] == "power_on":
                 lease_id = data.get("lease_id")
@@ -432,6 +458,9 @@ class _DragonBreathHTTP:
                         and lease.get("owner") == self._actor_id)
         except (AttributeError, KeyError, TypeError):
             return False
+
+    def _heat_is_ours(self, state):
+        return self._heating_for_us(state) and state.get("source") == "klipper"
 
     # -- authoritative state + API handshake --
     def _handshake(self):
@@ -620,6 +649,9 @@ class _DragonBreathHTTP:
             except ValueError:
                 data = {}
             return status, data
+        except Exception:
+            self._no_answer = True
+            raise
 
     def _log_latency(self, method, path, dt_ms, ok, quiet=False):
         # A slow request is always worth a WARN — it is exactly the latency that
